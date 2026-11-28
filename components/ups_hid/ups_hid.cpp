@@ -18,6 +18,15 @@
 namespace esphome {
 namespace ups_hid {
 
+// Controls run on the main loop and must not wait for a poll cycle (its USB
+// transfers need the main loop to complete), so they give up while one runs.
+#define UPS_HID_CONTROL_GUARD() \
+  std::unique_lock<std::mutex> poll_lock(poll_mutex_, std::try_to_lock); \
+  if (!poll_lock.owns_lock()) { \
+    ESP_LOGW(TAG, "UPS is busy polling - try again in a moment"); \
+    return false; \
+  }
+
 void UpsHidComponent::setup() {
   ESP_LOGCONFIG(TAG, log_messages::SETTING_UP);
   
@@ -27,15 +36,68 @@ void UpsHidComponent::setup() {
     return;
   }
   
+  // HID polling runs in its own task (see poll_task_fn_); update() only kicks it.
+  if (xTaskCreate(poll_task_fn_, "ups_hid_poll", 8192, this, 1, &poll_task_) != pdPASS) {
+    ESP_LOGE(TAG, "Failed to create the UPS poll task");
+    mark_failed();
+    return;
+  }
+
   // Protocol detection is deferred to update() method to handle asynchronous USB enumeration
   ESP_LOGCONFIG(TAG, log_messages::SETUP_COMPLETE);
 }
 
 void UpsHidComponent::update() {
+  // Start a poll cycle in the background, unless one is still running.
+  if (poll_busy_.exchange(true)) {
+    ESP_LOGV(TAG, "Previous poll still running, skipping this interval");
+    return;
+  }
+  xTaskNotifyGive(poll_task_);
+}
+
+void UpsHidComponent::loop() {
+  // Publish the result of a finished poll cycle on the main loop, since
+  // entities are not thread-safe.
+  switch (static_cast<PollResult>(poll_result_.exchange(static_cast<uint8_t>(PollResult::NONE)))) {
+    case PollResult::DATA: {
+      update_sensors();
+      bool timers_active = has_active_timers();
+      if (timers_active != fast_polling_mode_) {
+        set_fast_polling_mode(timers_active);
+      }
+      break;
+    }
+    case PollResult::FAILED:
+      ESP_LOGE(TAG, log_messages::TOO_MANY_FAILURES);
+      mark_failed();
+      break;
+    default:
+      break;
+  }
+}
+
+void UpsHidComponent::poll_task_fn_(void *arg) {
+  auto *self = static_cast<UpsHidComponent *>(arg);
+  while (true) {
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    PollResult result;
+    {
+      std::lock_guard<std::mutex> lock(self->poll_mutex_);
+      result = self->poll_cycle_();
+    }
+    self->poll_result_.store(static_cast<uint8_t>(result));
+    self->poll_busy_.store(false);
+  }
+}
+
+// Runs in the poll task: everything that talks to the UPS, nothing that
+// touches entities or component state owned by the main loop.
+UpsHidComponent::PollResult UpsHidComponent::poll_cycle_() {
   if (!transport_ || !transport_->is_connected()) {
     // Device not connected yet - normal during startup or after disconnection
     ESP_LOGD(TAG, log_messages::WAITING_FOR_DEVICE);
-    return;
+    return PollResult::NOT_CONNECTED;
   }
   
   // Check if protocol detection is needed
@@ -47,33 +109,30 @@ void UpsHidComponent::update() {
     } else {
       consecutive_failures_++;
       ESP_LOGW(TAG, log_messages::DETECTION_FAILED, consecutive_failures_);
-      
-      if (consecutive_failures_ > max_consecutive_failures_) {
-        ESP_LOGE(TAG, log_messages::TOO_MANY_FAILURES);
-        mark_failed();
-      }
-      return;
+      return consecutive_failures_ > max_consecutive_failures_ ? PollResult::FAILED
+                                                               : PollResult::READ_FAILED;
     }
   }
   
   // Normal data reading with active protocol
   if (read_ups_data()) {
-    update_sensors();
     consecutive_failures_ = 0;
     last_successful_read_ = millis();
     
     // Check for timer updates (fast polling during countdowns)
     check_and_update_timers();
-  } else {
-    consecutive_failures_++;
-    ESP_LOGW(TAG, log_messages::READ_FAILED, consecutive_failures_);
-    
-    if (consecutive_failures_ > max_consecutive_failures_) {
-      ESP_LOGW(TAG, log_messages::RESETTING_PROTOCOL);
-      active_protocol_.reset();  // Force protocol re-detection on next update
-      consecutive_failures_ = 0;
-    }
+    return PollResult::DATA;
   }
+
+  consecutive_failures_++;
+  ESP_LOGW(TAG, log_messages::READ_FAILED, consecutive_failures_);
+  
+  if (consecutive_failures_ > max_consecutive_failures_) {
+    ESP_LOGW(TAG, log_messages::RESETTING_PROTOCOL);
+    active_protocol_.reset();  // Force protocol re-detection on next update
+    consecutive_failures_ = 0;
+  }
+  return PollResult::READ_FAILED;
 }
 
 void UpsHidComponent::dump_config() {
@@ -232,19 +291,22 @@ bool UpsHidComponent::read_ups_data() {
     return false;
   }
   
-  std::lock_guard<std::mutex> lock(data_mutex_);
-  
-  // Preserve the detected protocol before reset
-  DeviceInfo::DetectedProtocol current_protocol = ups_data_.device.detected_protocol;
-  
-  // Reset data before reading
-  ups_data_.reset();
-  
-  // Restore the detected protocol after reset
-  ups_data_.device.detected_protocol = current_protocol;
+  // Read into a local copy and swap it in, so main-loop readers never wait
+  // on data_mutex_ for the length of a USB read (see poll_mutex_).
+  UpsData fresh;
+  fresh.reset();
+  {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    // Preserve the detected protocol across the reset
+    fresh.device.detected_protocol = ups_data_.device.detected_protocol;
+  }
   
   // Read data through protocol
-  bool success = active_protocol_->read_data(ups_data_);
+  bool success = active_protocol_->read_data(fresh);
+  {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    ups_data_ = fresh;
+  }
   
   if (success) {
     ESP_LOGV(TAG, "Successfully read UPS data");
@@ -457,6 +519,7 @@ void UpsHidComponent::register_delay_number(UpsDelayNumber *number) {
 
 // Test control methods
 bool UpsHidComponent::start_battery_test_quick() {
+  UPS_HID_CONTROL_GUARD();
   if (!active_protocol_) {
     ESP_LOGW(TAG, "No active protocol for battery test");
     return false;
@@ -465,6 +528,7 @@ bool UpsHidComponent::start_battery_test_quick() {
 }
 
 bool UpsHidComponent::start_battery_test_deep() {
+  UPS_HID_CONTROL_GUARD();
   if (!active_protocol_) {
     ESP_LOGW(TAG, "No active protocol for battery test");
     return false;
@@ -473,6 +537,7 @@ bool UpsHidComponent::start_battery_test_deep() {
 }
 
 bool UpsHidComponent::stop_battery_test() {
+  UPS_HID_CONTROL_GUARD();
   if (!active_protocol_) {
     ESP_LOGW(TAG, "No active protocol for battery test");
     return false;
@@ -481,6 +546,7 @@ bool UpsHidComponent::stop_battery_test() {
 }
 
 bool UpsHidComponent::start_ups_test() {
+  UPS_HID_CONTROL_GUARD();
   if (!active_protocol_) {
     ESP_LOGW(TAG, "No active protocol for UPS test");
     return false;
@@ -489,6 +555,7 @@ bool UpsHidComponent::start_ups_test() {
 }
 
 bool UpsHidComponent::stop_ups_test() {
+  UPS_HID_CONTROL_GUARD();
   if (!active_protocol_) {
     ESP_LOGW(TAG, "No active protocol for UPS test");
     return false;
@@ -498,6 +565,7 @@ bool UpsHidComponent::stop_ups_test() {
 
 // Beeper control methods
 bool UpsHidComponent::beeper_enable() {
+  UPS_HID_CONTROL_GUARD();
   if (!active_protocol_) {
     ESP_LOGW(TAG, "No active protocol for beeper control");
     return false;
@@ -506,6 +574,7 @@ bool UpsHidComponent::beeper_enable() {
 }
 
 bool UpsHidComponent::beeper_disable() {
+  UPS_HID_CONTROL_GUARD();
   if (!active_protocol_) {
     ESP_LOGW(TAG, "No active protocol for beeper control");
     return false;
@@ -514,6 +583,7 @@ bool UpsHidComponent::beeper_disable() {
 }
 
 bool UpsHidComponent::beeper_mute() {
+  UPS_HID_CONTROL_GUARD();
   if (!active_protocol_) {
     ESP_LOGW(TAG, "No active protocol for beeper control");
     return false;
@@ -522,6 +592,7 @@ bool UpsHidComponent::beeper_mute() {
 }
 
 bool UpsHidComponent::beeper_test() {
+  UPS_HID_CONTROL_GUARD();
   if (!active_protocol_) {
     ESP_LOGW(TAG, "No active protocol for beeper control");
     return false;
@@ -531,6 +602,7 @@ bool UpsHidComponent::beeper_test() {
 
 // Delay configuration methods
 bool UpsHidComponent::set_shutdown_delay(int seconds) {
+  UPS_HID_CONTROL_GUARD();
   if (!active_protocol_) {
     ESP_LOGW(TAG, "No active protocol for delay configuration");
     return false;
@@ -539,6 +611,7 @@ bool UpsHidComponent::set_shutdown_delay(int seconds) {
 }
 
 bool UpsHidComponent::set_start_delay(int seconds) {
+  UPS_HID_CONTROL_GUARD();
   if (!active_protocol_) {
     ESP_LOGW(TAG, "No active protocol for delay configuration");
     return false;
@@ -547,6 +620,7 @@ bool UpsHidComponent::set_start_delay(int seconds) {
 }
 
 bool UpsHidComponent::set_reboot_delay(int seconds) {
+  UPS_HID_CONTROL_GUARD();
   if (!active_protocol_) {
     ESP_LOGW(TAG, "No active protocol for delay configuration");
     return false;
@@ -629,7 +703,11 @@ void UpsHidComponent::check_and_update_timers() {
     last_timer_poll_ = now;
     
     // Try to read timer data
-    UpsData timer_data = ups_data_;  // Copy current data
+    UpsData timer_data;  // Copy current data
+    {
+      std::lock_guard<std::mutex> lock(data_mutex_);
+      timer_data = ups_data_;
+    }
     if (active_protocol_->read_timer_data(timer_data)) {
       // Update only timer-related fields
       {
@@ -639,14 +717,8 @@ void UpsHidComponent::check_and_update_timers() {
         ups_data_.test.timer_reboot = timer_data.test.timer_reboot;
       }
       
-      // Update fast polling mode based on timer activity
-      bool timers_active = has_active_timers();
-      if (timers_active != fast_polling_mode_) {
-        set_fast_polling_mode(timers_active);
-      }
-      
-      // Update timer sensors immediately when values change
-      update_sensors();
+      // Runs in the poll task: loop() publishes the sensors and updates
+      // fast polling mode once the cycle reports DATA.
     }
   }
 }

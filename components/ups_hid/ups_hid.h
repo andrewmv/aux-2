@@ -26,6 +26,7 @@ namespace esphome { namespace text_sensor { class TextSensor; } }
 #include <unordered_map>
 #include <string>
 #include <mutex>
+#include <atomic>
 
 #ifdef USE_ESP32
 #include "esp_err.h"
@@ -69,6 +70,7 @@ namespace esphome
 
       void setup() override;
       void update() override;
+      void loop() override;
       void dump_config() override;
       float get_setup_priority() const override { return setup_priority::DATA; }
 
@@ -158,6 +160,20 @@ namespace esphome
       uint32_t max_consecutive_failures_{5};  // Limit re-detection attempts
       UpsData ups_data_;
       mutable std::mutex data_mutex_;  // Protect ups_data_ access
+
+      // Background polling. HID transfers block for the whole poll cycle
+      // (dozens of control transfers), so they run in their own task instead
+      // of stalling ESPHome's main loop; results are published from loop().
+      // The main loop must never block on poll_mutex_: with a shared USB host
+      // library the poll task's transfers only complete when the main loop
+      // runs usb_host's loop(). Controls therefore try_lock it.
+      enum class PollResult : uint8_t { NONE = 0, NOT_CONNECTED, DATA, READ_FAILED, FAILED };
+      TaskHandle_t poll_task_{nullptr};
+      std::atomic<bool> poll_busy_{false};
+      std::atomic<uint8_t> poll_result_{0};
+      std::mutex poll_mutex_;  // Held by the poll task for a whole cycle
+      static void poll_task_fn_(void *arg);
+      PollResult poll_cycle_();
       
       // Fast polling for timer countdown
       bool fast_polling_mode_{false};

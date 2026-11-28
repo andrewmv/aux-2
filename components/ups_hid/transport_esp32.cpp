@@ -2,6 +2,8 @@
 #include "constants_ups.h"
 #include "esphome/core/log.h"
 #include "esphome/core/helpers.h"
+#include "esphome/core/application.h"
+#include "esphome/core/hal.h"
 
 #ifdef USE_ESP32
 
@@ -31,6 +33,7 @@ esp_err_t Esp32UsbTransport::initialize() {
     }
     
     ESP_LOGI(ESP32_USB_TAG, "Initializing ESP32 USB transport");
+    loop_task_ = xTaskGetCurrentTaskHandle();
     
     esp_err_t ret = setup_usb_host();
     if (ret != ESP_OK) {
@@ -160,7 +163,7 @@ esp_err_t Esp32UsbTransport::hid_get_report(uint8_t report_type, uint8_t report_
     
     ret = usb_host_transfer_submit_control(device_.client_hdl, transfer);
     if (ret == ESP_OK) {
-        if (xSemaphoreTake(done_sem, pdMS_TO_TICKS(timeout_ms)) == pdTRUE) {
+        if (wait_for_transfer_(done_sem, timeout_ms)) {
             ret = ctx.result;
             if (ret == ESP_OK && ctx.actual_bytes > sizeof(usb_setup_packet_t)) {
                 size_t data_received = ctx.actual_bytes - sizeof(usb_setup_packet_t);
@@ -258,7 +261,7 @@ esp_err_t Esp32UsbTransport::hid_set_report(uint8_t report_type, uint8_t report_
     
     ret = usb_host_transfer_submit_control(device_.client_hdl, transfer);
     if (ret == ESP_OK) {
-        if (xSemaphoreTake(done_sem, pdMS_TO_TICKS(timeout_ms)) == pdTRUE) {
+        if (wait_for_transfer_(done_sem, timeout_ms)) {
             ret = ctx.result;
             if (ret == ESP_OK) {
                 ESP_LOGD(ESP32_USB_TAG, "HID SET_REPORT success");
@@ -348,7 +351,7 @@ esp_err_t Esp32UsbTransport::get_string_descriptor(uint8_t string_index,
     
     ret = usb_host_transfer_submit_control(device_.client_hdl, transfer);
     if (ret == ESP_OK) {
-        if (xSemaphoreTake(done_sem, pdMS_TO_TICKS(timing::USB_SEMAPHORE_TIMEOUT_MS)) == pdTRUE) {
+        if (wait_for_transfer_(done_sem, timing::USB_SEMAPHORE_TIMEOUT_MS)) {
             ret = ctx.result;
             if (ret == ESP_OK && ctx.actual_bytes > sizeof(usb_setup_packet_t)) {
                 // Parse the USB string descriptor
@@ -414,6 +417,33 @@ std::string Esp32UsbTransport::get_last_error() const {
 }
 
 // Private methods implementation
+
+bool Esp32UsbTransport::wait_for_transfer_(SemaphoreHandle_t done_sem, uint32_t timeout_ms) {
+    // Own host library task (standalone boards): it pumps library events, so
+    // just wait. Same when called off the main loop task.
+    if (!shared_host_.load() || xTaskGetCurrentTaskHandle() != loop_task_) {
+        return xSemaphoreTake(done_sem, pdMS_TO_TICKS(timeout_ms)) == pdTRUE;
+    }
+
+    // Shared host library on the main loop task. EP0 (control) transfers only
+    // complete when usb_host_lib_handle_events() runs usbh_process(), and the
+    // owning usb_host component calls it from loop() on this very task, which
+    // is blocked here until the transfer completes. Pump the library events
+    // ourselves meanwhile (loop() can't run concurrently, so there's no
+    // second caller) and keep the task watchdog fed.
+    const uint32_t start = millis();
+    while (true) {
+        uint32_t event_flags = 0;
+        usb_host_lib_handle_events(0, &event_flags);
+        if (xSemaphoreTake(done_sem, pdMS_TO_TICKS(1)) == pdTRUE) {
+            return true;
+        }
+        if (millis() - start >= timeout_ms) {
+            return false;
+        }
+        App.feed_wdt();
+    }
+}
 
 void Esp32UsbTransport::set_last_error(const std::string& error) {
     std::lock_guard<std::mutex> lock(error_mutex_);
@@ -805,6 +835,7 @@ void Esp32UsbTransport::usb_lib_task(void* arg) {
         // it: register only as a client, and leave install, event handling and
         // uninstall to that component. The client task keeps running.
         ESP_LOGI(ESP32_USB_TAG, "USB Host library already installed by another component - sharing it");
+        transport->shared_host_ = true;
         transport->usb_lib_task_handle_ = nullptr;
         vTaskDelete(nullptr);
         return;

@@ -21,6 +21,19 @@ external_components:
       path: components
     components: [ups_hid]
 
+# A poll cycle at DEBUG logs ~130 lines every update_interval, and the
+# protocol repeats its INFO lines every cycle. The transport warns on every
+# probe of a report the UPS lacks (8 per cycle on the GX1500U: 0x11, 0x30-0x32),
+# so it is limited to errors. Raise these when debugging.
+logger:
+  logs:
+    ups_hid: INFO
+    ups_hid.factory: INFO
+    ups_hid.cyberpower_hid: WARN
+    ups_hid.apc_hid: WARN
+    ups_hid.generic: WARN
+    ups_hid.esp32_usb: ERROR
+
 ups_hid:
   id: ups_monitor
   update_interval: ${ups_update_interval}

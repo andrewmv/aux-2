@@ -21,14 +21,46 @@ ProtocolFactory::get_fallback_registry() {
     return fallback_registry;
 }
 
+// Protocol creators, defined in protocol_<vendor>.cpp.
+std::unique_ptr<UpsProtocolBase> create_apc_protocol(UpsHidComponent* parent);
+std::unique_ptr<UpsProtocolBase> create_cyberpower_protocol(UpsHidComponent* parent);
+std::unique_ptr<UpsProtocolBase> create_generic_protocol(UpsHidComponent* parent);
+
 void ProtocolFactory::ensure_initialized() {
-    // Registries are initialized on first access due to static storage
-    // This function exists for explicit initialization if needed
+    // Register the built-in protocols explicitly. They used to register
+    // themselves from static constructors in their own translation units, but
+    // ESPHome 2026.x links component sources from a static archive, and the
+    // linker drops object files nothing references - leaving the registries
+    // empty. Referencing the creators here keeps them linked.
     static bool initialized = false;
-    if (!initialized) {
-        ESP_LOGD(FACTORY_TAG, "Protocol factory registries initialized");
-        initialized = true;
+    if (initialized) {
+        return;
     }
+    initialized = true;  // Set first: the register_* calls re-enter here.
+
+    ProtocolInfo apc;
+    apc.creator = create_apc_protocol;
+    apc.name = "APC HID Protocol";
+    apc.description = "APC Back-UPS and Smart-UPS HID protocol implementation with comprehensive sensor support";
+    apc.supported_vendors = {0x051D};
+    apc.priority = 100;
+    register_protocol_for_vendor(0x051D, apc);
+
+    ProtocolInfo cyberpower;
+    cyberpower.creator = create_cyberpower_protocol;
+    cyberpower.name = "CyberPower HID Protocol";
+    cyberpower.description = "CyberPower CP series HID protocol with comprehensive sensor support and test functionality";
+    cyberpower.supported_vendors = {0x0764};
+    cyberpower.priority = 100;
+    register_protocol_for_vendor(0x0764, cyberpower);
+
+    ProtocolInfo generic;
+    generic.creator = create_generic_protocol;
+    generic.name = "Generic HID Protocol";
+    generic.description = "Universal HID protocol fallback for unknown UPS vendors with basic monitoring capabilities";
+    generic.supported_vendors = {};
+    generic.priority = 10;
+    register_fallback_protocol(generic);
 }
 
 void ProtocolFactory::register_protocol_for_vendor(uint16_t vendor_id, 

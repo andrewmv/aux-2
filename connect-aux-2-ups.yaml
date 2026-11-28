@@ -9,6 +9,12 @@ packages:
 esphome:
   name: connect-aux-2
 
+# The key Home Assistant provisioned; lets `esphome logs` / OTA authenticate.
+# Merges over the core package's empty `encryption:`.
+api:
+  encryption:
+    key: !secret aux2_api_key
+
 substitutions:
   ups_protocol: cyberpower  # CP1500; the hometheater-ups config uses the same
 

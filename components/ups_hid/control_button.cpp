@@ -38,12 +38,9 @@ void UpsHidButton::press_action() {
     return;
   }
 
-  // Get the active protocol
-  auto active_protocol = parent_->get_active_protocol();
-  if (!active_protocol) {
-    ESP_LOGE(BUTTON_TAG, "No active protocol available");
-    return;
-  }
+  // Go through the component's control methods rather than the protocol:
+  // they skip the action while a background poll cycle owns the device.
+  auto *active_protocol = parent_;
 
   bool success = false;
   

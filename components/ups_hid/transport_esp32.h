@@ -72,6 +72,13 @@ private:
     TaskHandle_t usb_lib_task_handle_{nullptr};
     TaskHandle_t usb_client_task_handle_{nullptr};
     std::atomic<bool> usb_tasks_running_{false};
+
+    // Set when another component (ESPHome's usb_host) owns the host library.
+    // Its events are then pumped from loop() on the main loop task, which a
+    // blocking transfer here would stall - see wait_for_transfer_().
+    std::atomic<bool> shared_host_{false};
+    TaskHandle_t loop_task_{nullptr};  // Task that ran initialize() (ESPHome's main loop)
+    bool wait_for_transfer_(SemaphoreHandle_t done_sem, uint32_t timeout_ms);
     
     // Error handling
     mutable std::mutex error_mutex_;
